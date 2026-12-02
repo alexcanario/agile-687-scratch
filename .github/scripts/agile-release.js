@@ -4601,12 +4601,18 @@ function reviewerRule(repository, environment, env = process.env) {
   if (repo.error && !found.json) return { error: repo.error };
   return { none: `the GitHub environment ${environment} ${found.json ? 'has no required reviewer' : 'does not exist'}: add at least one under Settings > Environments > ${environment} > Required reviewers${repo.json && repo.json.private === false ? '' : '; a private repository has that setting only on GitHub Enterprise, and the release pull request of agile-canary#708 is for the others'}` };
 }
-// Every attempt of the jobs of the runs of a workflow, the newest runs first. { jobs } | { error }; a workflow the repository does not have has no runs.
-function workflowJobs(repository, workflow, query, env) {
-  const runs = ghRead(`repos/${repository}/actions/workflows/${workflow}/runs?${query}`, env);
-  if (runs.error) return runs.missing ? { jobs: [] } : runs;
+// Every attempt of the jobs of the runs of a workflow that `match`, the newest runs first. { jobs } | { error }; a workflow the repository does not have has no runs.
+// Two lists: the plain one is current but ends at 100 runs; a filtered one (`branch`, `head_sha`, `event`) reaches older runs and lags minutes behind (seen in the
+// live run of #687), so a release right after its staging deploy would be refused. The filter is applied here, whatever the list answered.
+function workflowJobs(repository, workflow, query, match, env, most = 100) {
+  const runs = new Map();
+  for (const q of ['per_page=100', query]) {
+    const got = ghRead(`repos/${repository}/actions/workflows/${workflow}/runs?${q}`, env);
+    if (got.error) return got.missing ? { jobs: [] } : got;
+    for (const run of got.json.workflow_runs || []) if (match(run)) runs.set(run.id, run);
+  }
   const jobs = [];
-  for (const run of runs.json.workflow_runs || []) {
+  for (const run of [...runs.values()].sort((a, b) => b.id - a.id).slice(0, most)) {
     const got = ghRead(`repos/${repository}/actions/runs/${run.id}/jobs?filter=all&per_page=100`, env);
     if (got.error) return got;
     jobs.push(...(got.json.jobs || []));
@@ -4623,8 +4629,8 @@ function jobDeployed(job) {
 function stagingProof(repository, commit, staging, branch, env) {
   const name = `Deploy ${commit} to ${staging}`, short = commit.slice(0, 7), on = `branch=${encodeURIComponent(branch)}&per_page=100`;
   let unknown = false;
-  for (const query of [`head_sha=${commit}&${on}`, `event=workflow_dispatch&${on}`]) {
-    const found = workflowJobs(repository, 'staging.yml', query, env);
+  for (const [query, match] of [[`head_sha=${commit}&${on}`, x => x.head_sha === commit], [`event=workflow_dispatch&${on}`, x => x.event === 'workflow_dispatch']]) {
+    const found = workflowJobs(repository, 'staging.yml', query, x => x.head_branch === branch && match(x), env);
     if (found.error) return `the runs of staging.yml could not be read (${found.error}): staging is not proven for ${short}`;
     const said = found.jobs.filter(j => j.name === name).map(jobDeployed);
     if (said.includes('yes')) return null;
@@ -4637,7 +4643,7 @@ function stagingProof(repository, commit, staging, branch, env) {
 function lastDeployed(repository, environment, tagWorkflow, env) {
   const found = [];
   for (const workflow of ['production.yml', tagWorkflow]) {
-    const got = workflowJobs(repository, workflow, 'event=workflow_dispatch&per_page=30', env);
+    const got = workflowJobs(repository, workflow, 'event=workflow_dispatch&per_page=30', x => x.event === 'workflow_dispatch', env, 30);
     if (got.error) return got;
     for (const job of got.jobs) {
       const tag = String(job.name || '').startsWith('Deploy ') && String(job.name).endsWith(` to ${environment}`) ? job.name.slice(7, -` to ${environment}`.length) : '';
